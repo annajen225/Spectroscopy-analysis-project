@@ -8,4 +8,4 @@ The assignment uses ATR-FTIR spectra. The reaction is as follows: equal parts te
 
 If you need help with the Python coding, please see:
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/annajen225/Spectroscopy-analysis-project/blob/main/spectroscopy_project.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/annajen225/Spectroscopy-analysis-project/blob/main/ATR_FTIR_Kinetics_Instructor_Key.ipynb)
