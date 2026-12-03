@@ -454,103 +454,429 @@ def unmix_spectrum(
 
 
 # -------------------------------------------------------------------------
-# Part 3: Kinetics Fitting (Linearizations & Full Reversible 2nd-Order ODE)
+# Part 3: EquimolarAvg (2) Exact Normalization & Kinetics Pipeline
 # -------------------------------------------------------------------------
-def fit_linear_kinetics(
-    df: pd.DataFrame,
-    start_scan: int,
-    end_scan: int,
-    species_col: str = "Tetra_M",
-) -> Dict[str, float | np.ndarray]:
+def build_equimolar_avg2_table(
+    raw_df: pd.DataFrame,
+    dt_sec: float = 16.0,
+    c_std_sts: float = 0.5,
+    c_std_sulfite: float = 0.5,
+    c_std_tetra: float = 0.25,
+    c_std_tri: float = 0.25,
+    c_target_sts: float = 0.25,
+    norm_sulfite: float = 1.0,
+    c_init_tetra: float = 0.5,
+    c_target_tri: float = 0.25,
+    c_synth_init: float = 0.25,
+    avogadro: float = AVOGADRO,
+) -> Tuple[pd.DataFrame, Dict[str, float]]:
     """
-    Fit 1st-order (ln[A] vs t) and irreversible 2nd-order (1/[A] vs t) linear
-    models across scans [start_scan, end_scan].
+    Reproduce the exact column calculations of the `EquimolarAvg (2)` tab in
+    `24-0123_Tetra_Sulfite_Rxn.xlsx`.
+
+    Accepts `raw_df` containing either:
+      - Raw spectral weights: `STS_w`, `Sulfite_w`, `Tetra_w`, `Tri_w`
+        (e.g., from `unmix_spectrum`), OR
+      - Pre-averaged columns from the workbook (`STS_M_raw`, `Sulfite_M_raw`,
+        `Tri_M_raw`, plus `Tetra_w`).
+
+    Returns
+    -------
+    out_df : pd.DataFrame
+        Full table matching columns A–Y of `EquimolarAvg (2)`.
+    norm_factors : dict
+        Row-27 normalization factors (`STS`, `Sulfite`, `Tetra`, `Tri`).
     """
-    if end_scan <= start_scan + 1:
-        raise ValueError("Choose `end_scan` at least 2 scans higher than `start_scan`.")
+    n = len(raw_df)
+    scan_num = np.arange(1, n + 1, dtype=int)
+    time_s = scan_num * float(dt_sec)
+    rxn_time_min = (time_s - time_s[0]) / 60.0
 
-    sub = df.iloc[start_scan : end_scan + 1]
-    t = sub["Time_s"].to_numpy(dtype=float)
-    c = np.clip(sub[species_col].to_numpy(dtype=float), 1e-6, None)
+    # Raw spectral weights (Columns D–G)
+    w_sts = raw_df["STS_w"].to_numpy(dtype=float) if "STS_w" in raw_df else np.full(n, np.nan)
+    w_sulf = raw_df["Sulfite_w"].to_numpy(dtype=float) if "Sulfite_w" in raw_df else np.full(n, np.nan)
+    w_tetra = raw_df["Tetra_w"].to_numpy(dtype=float) if "Tetra_w" in raw_df else np.full(n, np.nan)
+    w_tri = raw_df["Tri_w"].to_numpy(dtype=float) if "Tri_w" in raw_df else np.full(n, np.nan)
 
-    m1, b1 = np.polyfit(t, np.log(c), 1)
-    r2_1 = float(np.corrcoef(t, np.log(c))[0, 1] ** 2)
+    # Raw molarities (Columns L–O)
+    # Equimolar (1)-(4) baseline-subtract STS & Tri at scan 1;
+    # EquimolarAvg (2) baseline-subtracts Tetra at the final scan: =(F_i - $F$25)*0.25
+    if "STS_M_raw" in raw_df:
+        sts_raw = raw_df["STS_M_raw"].to_numpy(dtype=float)
+    else:
+        sts_raw = (w_sts - w_sts[0]) * c_std_sts
 
-    m2, b2 = np.polyfit(t, 1.0 / c, 1)
-    r2_2 = float(np.corrcoef(t, 1.0 / c)[0, 1] ** 2)
+    if "Sulfite_M_raw" in raw_df:
+        sulf_raw = raw_df["Sulfite_M_raw"].to_numpy(dtype=float)
+    else:
+        sulf_raw = w_sulf * c_std_sulfite
 
-    return {
-        "t": t,
-        "c": c,
-        "slope_1st": float(m1),
-        "intercept_1st": float(b1),
-        "k1_s": float(-m1),
-        "r2_1st": r2_1,
-        "slope_2nd": float(m2),
-        "intercept_2nd": float(b2),
-        "kf_Ms": float(m2),
-        "kf_mol_cm3_s": float(m2 * 1000.0 / AVOGADRO),
-        "r2_2nd": r2_2,
+    if "Tetra_w" in raw_df:
+        tetra_raw = (w_tetra - w_tetra[-1]) * c_std_tetra
+    else:
+        t_tmp = raw_df["Tetra_M_raw"].to_numpy(dtype=float)
+        tetra_raw = t_tmp - t_tmp[-1]
+
+    if "Tri_M_raw" in raw_df:
+        tri_raw = raw_df["Tri_M_raw"].to_numpy(dtype=float)
+    else:
+        tri_raw = (w_tri - w_tri[0]) * c_std_tri
+
+    # Normalization factors (Row 27: L27, M27, N27, O27)
+    norm_sts = float(c_target_sts / sts_raw[-1])
+    norm_sulf = float(norm_sulfite)
+    norm_tetra = float(c_init_tetra / tetra_raw[0])
+    norm_tri = float(c_target_tri / tri_raw[-1])
+
+    norm_factors = {
+        "STS": norm_sts,
+        "Sulfite": norm_sulf,
+        "Tetra": norm_tetra,
+        "Tri": norm_tri,
     }
 
+    # Normalized molarities (Columns P–S)
+    sts_norm = sts_raw * norm_sts
+    sulf_norm = sulf_raw * norm_sulf
+    tetra_norm = tetra_raw * norm_tetra
+    tri_norm = tri_raw * norm_tri
 
-def fit_reversible_kinetics(
+    # Number densities in molec/cm^3 (Columns T–W): =M * 6.022E+23 / 1000
+    molec_factor = avogadro / 1000.0
+    sts_molec = sts_norm * molec_factor
+    sulf_molec = sulf_norm * molec_factor
+    tetra_molec = tetra_norm * molec_factor
+    tri_molec = tri_norm * molec_factor
+
+    # Synthetic Decay (Column Y): =0.25 - P
+    synth_decay = c_synth_init - sts_norm
+
+    out_df = pd.DataFrame({
+        "Scan #": scan_num,
+        "Time (s)": time_s,
+        "Reaction Time (min)": rxn_time_min,
+        "STS 0.25 M": w_sts,
+        "Sulfite 0.25 M": w_sulf,
+        "Tetra 0.25 M": w_tetra,
+        "Tri 0.125 M": w_tri,
+        "water.0": raw_df["water.0"].to_numpy(dtype=float) if "water.0" in raw_df else np.nan,
+        "res1": raw_df["res1"].to_numpy(dtype=float) if "res1" in raw_df else (
+            raw_df["RMSE"].to_numpy(dtype=float) if "RMSE" in raw_df else np.nan
+        ),
+        "res2": raw_df["res2"].to_numpy(dtype=float) if "res2" in raw_df else np.nan,
+        "res3": raw_df["res3"].to_numpy(dtype=float) if "res3" in raw_df else np.nan,
+        "STS_raw (M)": sts_raw,
+        "Sulfite_raw (M)": sulf_raw,
+        "Tetra_raw (M)": tetra_raw,
+        "Tri_raw (M)": tri_raw,
+        "STS (M)": sts_norm,
+        "Sulfite (M)": sulf_norm,
+        "Tetra (M)": tetra_norm,
+        "Tri (M)": tri_norm,
+        "STS (molec/cm3)": sts_molec,
+        "Sulfite(molec/cm3)": sulf_molec,
+        "Tetra(molec/cm3)": tetra_molec,
+        "Tri (molec/cm3)": tri_molec,
+        "Synth Decay": synth_decay,
+    })
+
+    return out_df, norm_factors
+
+
+def load_equimolar_avg2_from_excel(
+    filepath: str | Path = "24-0123_Tetra_Sulfite_Rxn.xlsx",
+    sheet_name: str = "EquimolarAvg (2)",
+    n_scans: int = 24,
+) -> Tuple[pd.DataFrame, Dict[str, float]]:
+    """
+    Read the raw averaged inputs from `EquimolarAvg (2)` and pass them through
+    `build_equimolar_avg2_table` to verify exact numerical parity with Excel.
+    """
+    df_xls = pd.read_excel(filepath, sheet_name=sheet_name, nrows=n_scans)
+    raw_df = pd.DataFrame({
+        "STS_w": df_xls["STS 0.25 M"],
+        "Sulfite_w": df_xls["Sulfite 0.25 M"],
+        "Tetra_w": df_xls["Tetra 0.25 M"],
+        "Tri_w": df_xls["Tri 0.125 M"],
+        "water.0": df_xls["water.0"],
+        "res1": df_xls["res1"],
+        "res2": df_xls["res2"],
+        "res3": df_xls["res3"],
+        "STS_M_raw": df_xls["STS (M)"],
+        "Sulfite_M_raw": df_xls["Sulfite (M)"],
+        "Tri_M_raw": df_xls["Tri (M)"],
+    })
+    return build_equimolar_avg2_table(raw_df)
+
+
+def fit_equimolar_avg2_kinetics(
     df: pd.DataFrame,
-    species_col: str = "Tetra_M",
     start_scan: int = 1,
+    end_scan: Optional[int] = None,
+    c_init_M: float = 0.25,
+    avogadro: float = AVOGADRO,
+    fit_method: str = "excel_exp",
+    k_1st_min_override: Optional[float] = None,
 ) -> Dict[str, float | np.ndarray]:
     """
-    Fit the full equimolar reversible second-order rate law across the entire
-    reaction trajectory (scans >= start_scan):
+    Reproduce the kinetics summary block (Rows 31–33) of `EquimolarAvg (2)`:
+      - Fits 1st-order decay to `Synth Decay` vs. `Reaction Time (min)`
+        (excluding non-positive `Synth Decay` points, e.g., final scan = 0).
+      - `k 1st order (1/s)`       = k_1st_min / 60
+      - `[]i (molec/cm3)`         = c_init_M * 6.022e23 / 1000
+      - `k 2nd order (cm3/molec/s)` = k_1st_s / conc_i_molec_cm3
 
-        d[A]/dt = -kf * [A]^2 + kb * (C0 - [A])^2
-
-    Returns fitted C0, kf, kb, implied K_eq = kf / kb, standard errors, R^2,
-    and predicted trajectory.
+    Parameters
+    ----------
+    fit_method : {'excel_exp', 'nonlinear_exp'}
+        'excel_exp' matches Excel's exponential trendline (OLS on ln(y) vs. t).
+        'nonlinear_exp' fits y = A * exp(k * t) via nonlinear least squares.
+    k_1st_min_override : float, optional
+        Pass -0.107 to replicate the exact hardcoded M31 cell in EquimolarAvg (2).
     """
-    sub = df.iloc[start_scan:].copy()
-    t_data = sub["Time_s"].to_numpy(dtype=float)
-    c_data = sub[species_col].to_numpy(dtype=float)
-    t0 = t_data[0]
+    if end_scan is None:
+        end_scan = int(df["Scan #"].max())
 
-    def _model(t_eval: np.ndarray, c0_eff: float, kf: float, kb: float, x_init: float) -> np.ndarray:
-        def rhs(_t, y):
-            a = y[0]
-            prod = max(c0_eff - a, 0.0)
-            return [-kf * a * a + kb * prod * prod]
+    sub = df[(df["Scan #"] >= start_scan) & (df["Scan #"] <= end_scan)].copy()
+    t_min = sub["Reaction Time (min)"].to_numpy(dtype=float)
+    y_val = sub["Synth Decay"].to_numpy(dtype=float)
 
-        sol = solve_ivp(rhs, (t_eval[0], t_eval[-1]), [c0_eff - x_init], t_eval=t_eval, rtol=1e-7, atol=1e-9)
-        return sol.y[0]
+    # Excel exponential trendlines ignore y <= 0 (such as Scan 24 where Synth Decay = 0)
+    pos = y_val > 0
+    t_fit = t_min[pos]
+    y_fit_obs = y_val[pos]
 
-    c0_guess = float(np.max(c_data)) * 1.02
-    p0 = [c0_guess, 0.03, 0.005, 0.002]
-    bounds = ([0.01, 1e-5, 1e-6, 0.0], [1.0, 10.0, 10.0, c0_guess * 0.5])
+    if len(t_fit) < 2:
+        raise ValueError("Need at least 2 scans with positive `Synth Decay` to fit.")
 
-    popt, pcov = curve_fit(_model, t_data, c_data, p0=p0, bounds=bounds, maxfev=8000)
-    perr = np.sqrt(np.diag(pcov))
-    c_pred = _model(t_data, *popt)
+    if fit_method == "excel_exp":
+        ln_y = np.log(y_fit_obs)
+        slope_min, intercept = np.polyfit(t_fit, ln_y, 1)
+        A_fit = float(np.exp(intercept))
+        k_1st_min = float(slope_min)
+        r2 = float(np.corrcoef(t_fit, ln_y)[0, 1] ** 2)
+    elif fit_method == "nonlinear_exp":
+        def _exp_decay(t, A, k):
+            return A * np.exp(k * t)
 
-    ss_res = float(np.sum((c_data - c_pred) ** 2))
-    ss_tot = float(np.sum((c_data - np.mean(c_data)) ** 2))
-    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else np.nan
+        popt, _ = curve_fit(_exp_decay, t_fit, y_fit_obs, p0=[float(y_fit_obs[0]), -0.5])
+        A_fit, k_1st_min = float(popt[0]), float(popt[1])
+        y_hat = _exp_decay(t_fit, A_fit, k_1st_min)
+        ss_res = float(np.sum((y_fit_obs - y_hat) ** 2))
+        ss_tot = float(np.sum((y_fit_obs - np.mean(y_fit_obs)) ** 2))
+        r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else np.nan
+    else:
+        raise ValueError("`fit_method` must be 'excel_exp' or 'nonlinear_exp'.")
 
-    c0_fit, kf_fit, kb_fit, _ = popt
+    if k_1st_min_override is not None:
+        k_1st_min = float(k_1st_min_override)
+
+    # Exact Row 31–33 Excel formulas
+    k_1st_s = k_1st_min / 60.0                          # M31: =k_1st_min / 60  (1/s)
+    conc_i_molec_cm3 = c_init_M * avogadro / 1000.0     # M32: =0.25*6.022E+23/1000 (molec/cm3)
+    k_2nd_cm3_molec_s = k_1st_s / conc_i_molec_cm3      # M33: =M31/M32 (cm3/molec/s)
+
+    t_curve = np.linspace(float(t_min.min()), float(t_min.max()), 200)
+    y_curve = A_fit * np.exp(k_1st_min * t_curve)
+
     return {
-        "t": t_data,
-        "c_obs": c_data,
-        "c_pred": c_pred,
-        "C0_M": float(c0_fit),
-        "kf_Ms": float(kf_fit),
-        "kf_se": float(perr[1]),
-        "kb_Ms": float(kb_fit),
-        "kb_se": float(perr[2]),
-        "Keq_fit": float(kf_fit / kb_fit),
-        "kf_mol_cm3_s": float(kf_fit * 1000.0 / AVOGADRO),
-        "kb_mol_cm3_s": float(kb_fit * 1000.0 / AVOGADRO),
-        "r2": float(r2),
-        "t0": float(t0),
+        "t_min": t_fit,
+        "y_obs": y_fit_obs,
+        "t_curve": t_curve,
+        "y_curve": y_curve,
+        "A_fit": A_fit,
+        "k_1st_min": k_1st_min,
+        "k_1st_s": k_1st_s,
+        "conc_i_M": float(c_init_M),
+        "conc_i_molec_cm3": conc_i_molec_cm3,
+        "k_2nd_cm3_molec_s": k_2nd_cm3_molec_s,
+        "r2": r2,
     }
 
+
+def kinetics_summary_table(kin_res: Dict) -> pd.DataFrame:
+    """Format Rows 31–33 of `EquimolarAvg (2)` as a clean display DataFrame."""
+    return pd.DataFrame([
+        {"Parameter": "k 1st order", "Value": kin_res["k_1st_s"],           "Units": "1/s"},
+        {"Parameter": "[]i",         "Value": kin_res["conc_i_molec_cm3"],  "Units": "molec/cm3"},
+        {"Parameter": "k 2nd order", "Value": kin_res["k_2nd_cm3_molec_s"], "Units": "cm3/molec/s"},
+    ])
+
+
+# -------------------------------------------------------------------------
+# Plotting Helpers Matching `EquimolarAvg (2)` Charts 0 & 1
+# -------------------------------------------------------------------------
+def plot_equimolar_avg2_kinetics(df: pd.DataFrame, kin_res: Dict) -> None:
+    """
+    Reproduce the two scatter charts from `EquimolarAvg (2)`:
+      - Left (Chart 0):  Normalized concentrations in molec/cm^3 vs. Reaction Time (min)
+      - Right (Chart 1): Synth Decay (0.25 - STS_norm) vs. Reaction Time (min) + exp fit
+    """
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 4.8))
+
+    t_min = df["Reaction Time (min)"]
+    series_map = [
+        ("Sulfite(molec/cm3)", "Sulfite", SPECIES_COLORS["Sulfite"]),
+        ("Tri (molec/cm3)",    "Tri",     SPECIES_COLORS["Tri"]),
+        ("STS (molec/cm3)",    "STS",     SPECIES_COLORS["STS"]),
+        ("Tetra(molec/cm3)",   "Tetra",   SPECIES_COLORS["Tetra"]),
+    ]
+    for col, label, color in series_map:
+        ax1.plot(t_min, df[col], "o", ms=5, color=color, label=label)
+
+    ax1.set_title("EquimolarAvg (2): Concentrations (molec/cm³)")
+    ax1.set_xlabel("Reaction Time (min)")
+    ax1.set_ylabel("Concentration (molec/cm³)")
+    ax1.legend(frameon=True)
+    ax1.grid(alpha=0.3)
+
+    # Chart 1: Synth Decay vs. Reaction Time (min)
+    ax2.plot(t_min, df["Synth Decay"], "o", color="#1f77b4", ms=5, label="Synth Decay (0.25 - STS)")
+    ax2.plot(
+        kin_res["t_curve"],
+        kin_res["y_curve"],
+        "r--",
+        lw=2.0,
+        label=(
+            f"y = {kin_res['A_fit']:.4f} exp({kin_res['k_1st_min']:.4f} t)\n"
+            f"R² = {kin_res['r2']:.4f}"
+        ),
+    )
+    info_text = (
+        f"k 1st order = {kin_res['k_1st_s']:.4e} 1/s\n"
+        f"[]i = {kin_res['conc_i_molec_cm3']:.4e} molec/cm³\n"
+        f"k 2nd order = {kin_res['k_2nd_cm3_molec_s']:.4e} cm³/molec/s"
+    )
+    ax2.text(
+        0.97, 0.55, info_text,
+        transform=ax2.transAxes, ha="right", va="top", fontsize=8.5,
+        bbox=dict(boxstyle="round,pad=0.4", facecolor="#f9f9f9", edgecolor="gray"),
+    )
+    ax2.set_title("EquimolarAvg (2): Synth Decay")
+    ax2.set_xlabel("Reaction Time (min)")
+    ax2.set_ylabel("Synth Decay (M)")
+    ax2.legend(fontsize=8.5, loc="upper right")
+    ax2.grid(alpha=0.3)
+
+    plt.tight_layout()
+    plt.show()
+
+
+# -------------------------------------------------------------------------
+# Excel Export Matching `EquimolarAvg (2)` Exact Layout & Live Formulas
+# -------------------------------------------------------------------------
+def export_equimolar_avg2_excel(
+    df: pd.DataFrame,
+    kin_res: Dict,
+    filename: str = "Sulfur_Kinetics_EquimolarAvg2.xlsx",
+    sheet_name: str = "EquimolarAvg (2)",
+    dt_sec: float = 16.0,
+    c_std_tetra: float = 0.25,
+    c_target_sts: float = 0.25,
+    norm_sulfite: float = 1.0,
+    c_init_tetra: float = 0.5,
+    c_target_tri: float = 0.25,
+    c_synth_init: float = 0.25,
+) -> Path:
+    """
+    Export an `.xlsx` workbook matching the exact columns (A–Y), live Excel
+    formulas, Row 27 `Norm` block, and Rows 31–33 kinetics summary of
+    `EquimolarAvg (2)`.
+    """
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = sheet_name
+
+    # Row 1 headers matching EquimolarAvg (2) columns A–Y (X left blank)
+    headers = {
+        "A": "Scan #",
+        "B": "Time (s)",
+        "C": "Reaction Time (min)",
+        "D": "STS 0.25 M",
+        "E": "Sulfite 0.25 M",
+        "F": "Tetra 0.25 M",
+        "G": "Tri 0.125 M",
+        "H": "water.0",
+        "I": "res1",
+        "J": "res2",
+        "K": "res3",
+        "L": "STS (M)",
+        "M": "Sulfite (M)",
+        "N": "Tetra (M)",
+        "O": "Tri (M)",
+        "P": "STS (M)",
+        "Q": "Sulfite (M)",
+        "R": "Tetra (M)",
+        "S": "Tri (M)",
+        "T": "STS (molec/cm3)",
+        "U": "Sulfite(molec/cm3)",
+        "V": "Tetra(molec/cm3)",
+        "W": "Tri (molec/cm3)",
+        "Y": "Synth Decay",
+    }
+    for col_letter, title in headers.items():
+        ws[f"{col_letter}1"] = title
+
+    n = len(df)
+    last_row = n + 1        # Row 25 when n = 24
+    norm_row = last_row + 2 # Row 27 when n = 24
+    k_row = norm_row + 4    # Row 31 when n = 24
+
+    for idx in range(n):
+        r = idx + 2
+        row = df.iloc[idx]
+        ws[f"A{r}"] = int(row["Scan #"])
+        ws[f"B{r}"] = f"=A{r}*{dt_sec:g}"
+        ws[f"C{r}"] = f"=(B{r}-$B$2)/60"
+
+        for col_letter, df_col in [
+            ("D", "STS 0.25 M"), ("E", "Sulfite 0.25 M"),
+            ("F", "Tetra 0.25 M"), ("G", "Tri 0.125 M"),
+            ("H", "water.0"), ("I", "res1"), ("J", "res2"), ("K", "res3"),
+            ("L", "STS_raw (M)"), ("M", "Sulfite_raw (M)"), ("O", "Tri_raw (M)"),
+        ]:
+            val = row[df_col]
+            ws[f"{col_letter}{r}"] = None if pd.isna(val) else float(val)
+
+        # Live formulas matching EquimolarAvg (2)
+        ws[f"N{r}"] = f"=(F{r}-$F${last_row})*{c_std_tetra:g}"
+        ws[f"P{r}"] = f"=L{r}*L${norm_row}"
+        ws[f"Q{r}"] = f"=M{r}*M${norm_row}"
+        ws[f"R{r}"] = f"=N{r}*N${norm_row}"
+        ws[f"S{r}"] = f"=O{r}*O${norm_row}"
+        ws[f"T{r}"] = f"=P{r}*6.022E+23/1000"
+        ws[f"U{r}"] = f"=Q{r}*6.022E+23/1000"
+        ws[f"V{r}"] = f"=R{r}*6.022E+23/1000"
+        ws[f"W{r}"] = f"=S{r}*6.022E+23/1000"
+        ws[f"Y{r}"] = f"={c_synth_init:g}-P{r}"
+
+    # Row 27: Norm factors
+    ws[f"C{norm_row}"] = "Norm"
+    ws[f"L{norm_row}"] = f"={c_target_sts:g}/L{last_row}"
+    ws[f"M{norm_row}"] = norm_sulfite
+    ws[f"N{norm_row}"] = f"={c_init_tetra:g}/N2"
+    ws[f"O{norm_row}"] = f"={c_target_tri:g}/O{last_row}"
+
+    # Rows 31–33: Kinetics summary block
+    ws[f"L{k_row}"]     = "k 1st order"
+    ws[f"M{k_row}"]     = f"={kin_res['k_1st_min']}/60"
+    ws[f"N{k_row}"]     = "1/s"
+
+    ws[f"L{k_row + 1}"] = "[]i"
+    ws[f"M{k_row + 1}"] = f"={kin_res['conc_i_M']:g}*6.022E+23/1000"
+    ws[f"N{k_row + 1}"] = "molec/cm3"
+
+    ws[f"L{k_row + 2}"] = "k 2nd order"
+    ws[f"M{k_row + 2}"] = f"=M{k_row}/M{k_row + 1}"
+    ws[f"N{k_row + 2}"] = "cm3/molec/s"
+
+    ws.freeze_panes = "A2"
+    out_path = Path(filename)
+    wb.save(out_path)
+    print(f"Exported EquimolarAvg (2)-format workbook: {out_path.resolve()}")
+    return out_path
 
 # -------------------------------------------------------------------------
 # Publication-Quality Plotting Helpers
