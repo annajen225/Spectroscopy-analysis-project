@@ -858,7 +858,7 @@ def plot_k_tab_species_panels(df, k_results, initial_M=None, title="Tab 'K' Spec
     fig.suptitle(title, fontweight="bold", y=1.01)
     plt.tight_layout()
     plt.show()
-        pd.DataFrame({"Wavenumber": wn, "Absorbance": y_rxn}).to_csv(
+    pd.DataFrame({"Wavenumber": wn, "Absorbance": y_rxn}).to_csv(
             os.path.join(out_dir, f"rxn_{scan:02d}.csv"), index=False
         )
 
