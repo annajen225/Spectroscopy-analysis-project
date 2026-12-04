@@ -573,6 +573,291 @@ def generate_demo_dataset(out_dir="demo_data", n_scans=24, scan_interval_sec=16.
             + 0.005 * ((wn - 1100.0) / 250.0)
             + rng.normal(0, 0.0025, size=len(wn))
         )
+        # =============================================================================
+# 7. EXACT MATCH FOR TAB 'Equimolar (2)' AND TAB 'K'
+# =============================================================================
+
+def compute_equimolar2_time(scan_num):
+    """
+    Exact timestamp formula from tab 'Equimolar (2)' (Cols A-C):
+      - Scan 0       : Time (s) = 0.0
+      - Scan n >= 1  : Time (s) = (n - 1) * 30.0 + 7.5
+      - Time (min)   : Time (s) / 60.0
+    """
+    scan_num = int(scan_num)
+    t_sec = 0.0 if scan_num == 0 else (scan_num - 1) * 30.0 + 7.5
+    return t_sec, t_sec / 60.0
+
+
+def deconvolve_spectrum_cls_with_water(
+    wn, y_rxn, ref_spectra,
+    species_order=("STS", "Sulfite", "Tetra", "Tri"),
+    water_ref=None,
+    non_negative=False,
+    include_linear_baseline=False,
+):
+    """
+    Beer-Lambert CLS matching Cols D-H of 'Equimolar (2)'.
+    Pass water_ref=(wn_w, ab_w) if you want to include the 'water.0' column (Col H).
+    """
+    names = list(species_order)
+    cols = [align_to_grid(ref_spectra[sp][0], ref_spectra[sp][1], wn) for sp in species_order]
+
+    if water_ref is not None:
+        names.append("Water")
+        cols.append(align_to_grid(water_ref[0], water_ref[1], wn))
+
+    if include_linear_baseline:
+        x_norm = np.linspace(-1.0, 1.0, len(wn))
+        cols.extend([np.ones_like(wn), x_norm])
+
+    X = np.column_stack(cols)
+    y = np.asarray(y_rxn, dtype=float)
+
+    if non_negative and not include_linear_baseline:
+        coeffs, _ = nnls(X, y)
+    else:
+        coeffs, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
+
+    y_fit = X @ coeffs
+    res = y - y_fit
+    ss_res = np.sum(res ** 2)
+    ss_tot = np.sum((y - np.mean(y)) ** 2)
+
+    weights = {name: float(coeffs[i]) for i, name in enumerate(names)}
+    metrics = {
+        "res1_ss": float(ss_res / len(res)),           # MSE
+        "rmse": float(np.sqrt(np.mean(res ** 2))),     # RMS residual
+        "max_abs_res": float(np.max(np.abs(res))),
+        "r2": float(1.0 - ss_res / ss_tot) if ss_tot > 0 else np.nan,
+    }
+    return weights, y_fit, metrics
+
+
+def weights_to_concentrations_equimolar2(results_df, ref_conc):
+    """
+    Exact concentration and sulfur mass-balance formulas from tab 'Equimolar (2)':
+      Col L: STS (M)     = STS_w * ref_conc['STS']
+      Col M: Sulfite (M) = Sulfite_w * ref_conc['Sulfite']
+      Col N: Tetra (M)   = Tetra_w * ref_conc['Tetra']
+      Col O: Tri (M)     = (Tri_w - Tri_w[scan 0]) * ref_conc['Tri']
+      Cols P-T: S_STS = 2*STS, S_Sulfite = Sulfite, S_Tetra = 4*Tetra, S_Tri = 3*Tri, Total_S = sum
+    """
+    df = results_df.copy().reset_index(drop=True)
+    tri_w0 = df["Tri_w"].iloc[0]
+
+    # Cols L-O: Direct Beer-Lambert molarity (ONLY Tri has Scan 0 subtracted; no endpoint scaling)
+    df["STS_M"]     = df["STS_w"] * ref_conc["STS"]
+    df["Sulfite_M"] = df["Sulfite_w"] * ref_conc["Sulfite"]
+    df["Tetra_M"]   = df["Tetra_w"] * ref_conc["Tetra"]
+    df["Tri_M"]     = (df["Tri_w"] - tri_w0) * ref_conc["Tri"]
+
+    # Cols P-T: Sulfur atom mass balance
+    df["S_STS"]     = 2.0 * df["STS_M"]
+    df["S_Sulfite"] = 1.0 * df["Sulfite_M"]
+    df["S_Tetra"]   = 4.0 * df["Tetra_M"]
+    df["S_Tri"]     = 3.0 * df["Tri_M"]
+    df["Total_S_M"] = df["S_STS"] + df["S_Sulfite"] + df["S_Tetra"] + df["S_Tri"]
+
+    return df
+
+
+def analyze_k_tab(
+    df,
+    eq_scan=14,
+    eq_window=None,
+    t_max_fit_min=3.5,
+    initial_M=0.769 / 306.27 / 0.005,
+    kf_min_override=None,
+    chang_kf_M_s=0.015,
+    chang_kb_M_s=0.0017,
+    modeled_kf_s=0.02,
+    modeled_kb_s=0.0004,
+):
+    """
+    Reproduce the full calculation table in tab 'K' of 24-0123_Tetra_Sulfite_Rxn.xlsx:
+      - Rows 1-2  : Equilibrium K from all 4 measured species at equilibrium
+      - Rows 6-7  : Stoichiometric K assuming [Sulfite]=[Tetra] and [Tri]=[STS]
+      - Rows 13-14: Initial concentration in M and molec/cm^3
+      - Rows 16-19: kf (1/min, 1/s, cm^3 molec^-1 s^-1) and kb = kf / K
+      - Rows 21-25: Literature comparison (Chang)
+      - Rows 28-31: Modeled parameters (kf, kb, K = kf/kb)
+
+    Parameters
+    ----------
+    eq_scan : int
+        Scan # used for equilibrium (default 14 matches Excel Row 15 of EquimolarAvg / ~6.6 min).
+    eq_window : tuple of (scan_start, scan_end), optional
+        If provided (e.g., (12, 16)), averages concentrations across that scan range instead of a single scan.
+    kf_min_override : float, optional
+        If None, fits apparent 1st-order decay kf (1/min) to [Tetra] over t <= t_max_fit_min.
+        Pass 1.064 to match the exact hard-coded kf in tab 'K' cell B17.
+    """
+    # 1) Select equilibrium row(s)
+    if eq_window is not None:
+        sub_eq = df[(df["Scan"] >= eq_window[0]) & (df["Scan"] <= eq_window[1])]
+        c_tet = sub_eq["Tetra_M"].mean()
+        c_sul = sub_eq["Sulfite_M"].mean()
+        c_sts = sub_eq["STS_M"].mean()
+        c_tri = sub_eq["Tri_M"].mean()
+    else:
+        row_eq = df.loc[df["Scan"] == eq_scan].iloc[0]
+        c_tet, c_sul, c_sts, c_tri = (
+            row_eq["Tetra_M"], row_eq["Sulfite_M"], row_eq["STS_M"], row_eq["Tri_M"]
+        )
+
+    # Tab K Row 2 (Measured K) & Row 7 (Stoichiometric K: Sulfite=Tetra, Tri=STS)
+    K_measured = (c_tri * c_sts) / (c_tet * c_sul)
+    K_stoich   = (c_sts * c_sts) / (c_tet * c_tet)
+
+    # Tab K Rows 13-14: Initial concentration [ ]i
+    c_init_M = float(initial_M)
+    c_init_molec = c_init_M * M_TO_MOLEC_CM3
+
+    # Tab K Row 17: kf (1/min) via 1st-order exponential fit on early Tetra decay (or override)
+    if kf_min_override is not None:
+        kf_min = float(kf_min_override)
+    else:
+        early = df[(df["Time_min"] <= t_max_fit_min) & (df["Tetra_M"] > 0.01)].copy()
+        t_m = early["Time_min"].to_numpy()
+        y_m = early["Tetra_M"].to_numpy()
+        # Fit C(t) = (C0 - Ceq)*exp(-k*t) + Ceq so reversible plateau doesn't bias kf
+        def rev_exp(t, amp, k_min, c_eq):
+            return amp * np.exp(-k_min * t) + c_eq
+        popt, _ = curve_fit(
+            rev_exp, t_m, y_m,
+            p0=[max(y_m[0] - c_tet, 0.1), 0.5, max(c_tet, 0.01)],
+            bounds=([0.0, 0.0, 0.0], [np.inf, np.inf, np.inf]),
+            maxfev=10000,
+        )
+        kf_min = float(popt[1])
+
+    # Tab K Rows 18-19: Convert kf and kb to 1st-order (s^-1) and 2nd-order (cm^3 molec^-1 s^-1 & M^-1 s^-1)
+    kf_s = kf_min / 60.0
+    kf_2nd_cm3 = kf_s / c_init_molec
+    kf_2nd_M_s = kf_s / c_init_M
+
+    kb_s = kf_s / K_measured
+    kb_2nd_cm3 = kf_2nd_cm3 / K_measured
+    kb_2nd_M_s = kf_2nd_M_s / K_measured
+
+    # Tab K Rows 21-25: Chang literature values
+    chang_kf_cm3 = chang_kf_M_s / M_TO_MOLEC_CM3
+    chang_kb_cm3 = chang_kb_M_s / M_TO_MOLEC_CM3
+    chang_K = chang_kf_M_s / chang_kb_M_s
+
+    # Tab K Rows 28-31: Modeled values
+    mod_kf_cm3 = modeled_kf_s / c_init_molec
+    mod_kb_cm3 = modeled_kb_s / c_init_molec
+    mod_K = modeled_kf_s / modeled_kb_s
+
+    # Formatted summary tables matching Tab 'K'
+    eq_table = pd.DataFrame([
+        {"Method": "Measured (Tab K Row 2)",      "Tetra (M)": c_tet, "Sulfite (M)": c_sul, "STS (M)": c_sts, "Tri (M)": c_tri, "K_eq": K_measured},
+        {"Method": "Stoichiometric (Tab K Row 7)", "Tetra (M)": c_tet, "Sulfite (M)": c_tet, "STS (M)": c_sts, "Tri (M)": c_sts, "K_eq": K_stoich},
+    ])
+
+    rate_table = pd.DataFrame([
+        {
+            "Source": "Experimental (This Run)",
+            "kf (1/s)": kf_s,
+            "kb (1/s)": kb_s,
+            "kf (M^-1 s^-1)": kf_2nd_M_s,
+            "kb (M^-1 s^-1)": kb_2nd_M_s,
+            "kf (cm^3 molec^-1 s^-1)": kf_2nd_cm3,
+            "kb (cm^3 molec^-1 s^-1)": kb_2nd_cm3,
+            "K_eq": K_measured,
+        },
+        {
+            "Source": "Literature (Chang)",
+            "kf (1/s)": chang_kf_M_s * c_init_M,
+            "kb (1/s)": chang_kb_M_s * c_init_M,
+            "kf (M^-1 s^-1)": chang_kf_M_s,
+            "kb (M^-1 s^-1)": chang_kb_M_s,
+            "kf (cm^3 molec^-1 s^-1)": chang_kf_cm3,
+            "kb (cm^3 molec^-1 s^-1)": chang_kb_cm3,
+            "K_eq": chang_K,
+        },
+        {
+            "Source": "Modeled (Tab K Rows 28-31)",
+            "kf (1/s)": modeled_kf_s,
+            "kb (1/s)": modeled_kb_s,
+            "kf (M^-1 s^-1)": modeled_kf_s / c_init_M,
+            "kb (M^-1 s^-1)": modeled_kb_s / c_init_M,
+            "kf (cm^3 molec^-1 s^-1)": mod_kf_cm3,
+            "kb (cm^3 molec^-1 s^-1)": mod_kb_cm3,
+            "K_eq": mod_K,
+        },
+    ])
+
+    return {
+        "eq_table": eq_table,
+        "rate_table": rate_table,
+        "K_measured": K_measured,
+        "K_stoich": K_stoich,
+        "c_init_M": c_init_M,
+        "c_init_molec": c_init_molec,
+        "kf_min": kf_min,
+        "kf_s": kf_s,
+        "kb_s": kb_s,
+        "kf_2nd_M_s": kf_2nd_M_s,
+        "kb_2nd_M_s": kb_2nd_M_s,
+        "kf_2nd_cm3": kf_2nd_cm3,
+        "kb_2nd_cm3": kb_2nd_cm3,
+    }
+
+
+def plot_k_tab_species_panels(df, k_results, initial_M=None, title="Tab 'K' Species Profiles & Reversible Kinetic Model"):
+    """
+    Reproduce the 4 individual species panels from tab 'K'
+    (Thiosulfate, Tetrathionate, Sulfite, Trithionate), overlaying the
+    reversible 2nd-order kinetic curve using the extracted (kf, kb) and Chang's (kf, kb).
+    """
+    t_min = df["Time_min"].to_numpy()
+    t_fine_s = np.linspace(0.0, t_min.max() * 60.0, 400)
+    c0 = float(df["Tetra_M"].iloc[0]) if initial_M is None else float(initial_M)
+
+    def simulate_reversible(kf_M_s, kb_M_s, c_init):
+        dt = t_fine_s[1] - t_fine_s[0]
+        tet, sul, sts, tri = c_init, c_init, 0.0, 0.0
+        out = {"Tetra": [], "Sulfite": [], "STS": [], "Tri": []}
+        for _ in t_fine_s:
+            out["Tetra"].append(tet)
+            out["Sulfite"].append(sul)
+            out["STS"].append(sts)
+            out["Tri"].append(tri)
+            rate = kf_M_s * tet * sul - kb_M_s * sts * tri
+            tet -= rate * dt
+            sul -= rate * dt
+            sts += rate * dt
+            tri += rate * dt
+        return {k: np.array(v) for k, v in out.items()}
+
+    sim_exp   = simulate_reversible(k_results["kf_2nd_M_s"], k_results["kb_2nd_M_s"], c0)
+    sim_chang = simulate_reversible(0.015, 0.0017, c0)
+
+    fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.5), sharex=True)
+    panel_order = [
+        ("STS",     "Thiosulfate ($\\mathrm{S_2O_3^{2-}}$)"),
+        ("Tetra",   "Tetrathionate ($\\mathrm{S_4O_6^{2-}}$)"),
+        ("Sulfite", "Sulfite ($\\mathrm{SO_3^{2-}}$)"),
+        ("Tri",     "Trithionate ($\\mathrm{S_3O_6^{2-}}$)"),
+    ]
+
+    for ax, (sp, label) in zip(axes.flat, panel_order):
+        st = SPECIES_STYLES[sp]
+        ax.scatter(t_min, df[f"{sp}_M"], color=st["color"], marker=st["marker"], s=32, label="Measured (Equimolar 2)")
+        ax.plot(t_fine_s / 60.0, sim_exp[sp], color="black", lw=1.8, ls="--", label="Exp. $k_f, k_b$ model")
+        ax.plot(t_fine_s / 60.0, sim_chang[sp], color="gray", lw=1.4, ls=":", label="Chang lit. model")
+        ax.set_title(label, fontweight="bold")
+        ax.set_ylabel("Concentration (M)")
+        ax.legend(loc="best", fontsize=8.5, frameon=True)
+
+    axes[1, 0].set_xlabel("Reaction Time (min)")
+    axes[1, 1].set_xlabel("Reaction Time (min)")
+    fig.suptitle(title, fontweight="bold", y=1.01)
+    plt.tight_layout()
+    plt.show()
         pd.DataFrame({"Wavenumber": wn, "Absorbance": y_rxn}).to_csv(
             os.path.join(out_dir, f"rxn_{scan:02d}.csv"), index=False
         )
