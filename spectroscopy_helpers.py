@@ -252,31 +252,61 @@ def calc_conc_single_peak(abs_mix_val, abs_ref_val, ref_conc):
     return ref_conc * (abs_mix_val / abs_ref_val)
 
 
-def calc_conc_cls(wn, abs_mix, ref_spectra, ref_concs, include_linear_baseline=True):
-    """
-    Classical Least Squares (NNLS) full-spectrum quantification.
-    Models A_mix(v) = sum_i [ c_i * (A_ref_i(v) / c_ref_i) ] + (optional linear baseline).
-    """
+
+from scipy.optimize import lsq_linear
+import numpy as np
+
+def calc_conc_cls(wn, abs_mix, ref_spectra, ref_concs,
+                  include_linear_baseline=True):
+
     species_order = list(ref_spectra.keys())
-    # Basis matrix columns = unit-concentration reference spectra (A_ref / C_ref)
-    columns = [ref_spectra[sp] / ref_concs[sp] for sp in species_order]
+
+    # Unit-concentration reference spectra
+    columns = [
+        ref_spectra[sp] / ref_concs[sp]
+        for sp in species_order
+    ]
+
+    n_species = len(species_order)
 
     if include_linear_baseline:
-        # Allow positive or negative linear baseline via split non-negative columns
         wn_norm = (wn - wn.mean()) / (wn.max() - wn.min())
+
         columns.extend([
-            np.ones_like(wn), -np.ones_like(wn),
-            wn_norm, -wn_norm
+            np.ones_like(wn),
+            wn_norm
         ])
 
     M = np.column_stack(columns)
-    coeffs, _ = nnls(M, abs_mix)
 
-    concs = {sp: float(coeffs[i]) for i, sp in enumerate(species_order)}
+    # Species concentrations >= 0
+    # Baseline intercept and slope unrestricted
+    lower_bounds = np.array(
+        [0.0] * n_species +
+        ([-np.inf, -np.inf] if include_linear_baseline else [])
+    )
+
+    upper_bounds = np.full(M.shape[1], np.inf)
+
+    result = lsq_linear(
+        M, abs_mix,
+        bounds=(lower_bounds, upper_bounds)
+    )
+
+    coeffs = result.x
+
+    concs = {
+        sp: float(coeffs[i])
+        for i, sp in enumerate(species_order)
+    }
+
     reconstructed = M @ coeffs
-    ss_res = np.sum((abs_mix - reconstructed) ** 2)
-    ss_tot = np.sum((abs_mix - np.mean(abs_mix)) ** 2)
-    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 0 else np.nan
+
+    ss_res = np.sum((abs_mix - reconstructed)**2)
+    ss_tot = np.sum((abs_mix - np.mean(abs_mix))**2)
+
+    r2 = 1 - ss_res / ss_tot if ss_tot > 0 else np.nan
+
     return concs, reconstructed, r2
 
 
