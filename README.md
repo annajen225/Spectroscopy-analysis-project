@@ -7,5 +7,5 @@ The Github contains data files, as well as the code block. Please open it in Goo
 The assignment uses ATR-FTIR spectra. The reaction is as follows: equal parts tetrathionate (S4O62-) and sulfite (SO32-), with the reaction equilibrium being S4O62- + SO32- ↔ S2O32- + S3O62- .  The assignment will ask you to do basic analysis from the CSV files, including some kinetics analysis towards the end.
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/annajen225/Spectroscopy-analysis-project/blob/main/Student_Assignment.ipynb)
 
-
+This is the instructor version:
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/annajen225/Spectroscopy-analysis-project/blob/main/Instructor_Key.ipynb)
