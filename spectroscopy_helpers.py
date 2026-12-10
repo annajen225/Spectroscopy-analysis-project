@@ -495,6 +495,13 @@ def plot_kinetics_curves(df_conc, fit_res=None, title="Reaction Kinetics: Concen
                 fit_res["t_smooth"], fit_res["curves"][sp], "--", lw=2.2,
                 color=SPECIES_COLORS[sp], alpha=0.8
             )
+     total_sulfur = (
+        4 * df_conc["S4O6"] +
+        df_conc["SO3"] +
+        2 * df_conc["S2O3"] +
+        3 * df_conc["S3O6"]
+    )
+    ax.plot(t, total_sulfur, "k--", lw=2.2, label="Total Sulfur")
 
     ax.set_xlabel("Time (min)", fontsize=12)
     ax.set_ylabel("Concentration (M)", fontsize=12)
